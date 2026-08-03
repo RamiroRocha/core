@@ -797,3 +797,83 @@ impl ReservesMonero for AliceState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::bob;
+    use ::bitcoin::address::NetworkUnchecked;
+    use swap_env::env::{GetConfig, Regtest};
+
+    const BTC: u64 = 100_000;
+
+    fn address() -> bitcoin::Address {
+        "bcrt1q08pfqpsyrt7acllzyjm8q5qsz5capvyahm49rw"
+            .parse::<::bitcoin::Address<NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked()
+    }
+
+    fn alice() -> State0 {
+        State0::new(
+            bitcoin::Amount::from_sat(BTC),
+            monero::Amount::from_piconero(1_000_000),
+            Regtest::get_config(),
+            address(),
+            address(),
+            bitcoin::Amount::from_sat(1_000),
+            bitcoin::Amount::from_sat(1_000),
+            &mut rand::thread_rng(),
+        )
+    }
+
+    /// Bob's first message, with the two fees he gets to choose.
+    fn message0_with_fees(tx_cancel_fee: u64, tx_refund_fee: u64) -> Message0 {
+        bob::State0::new(
+            Uuid::new_v4(),
+            &mut rand::thread_rng(),
+            bitcoin::Amount::from_sat(BTC),
+            monero::Amount::from_piconero(1_000_000),
+            Regtest::get_config().bitcoin_cancel_timelock.into(),
+            Regtest::get_config().bitcoin_punish_timelock.into(),
+            address(),
+            1,
+            bitcoin::Amount::from_sat(tx_refund_fee),
+            bitcoin::Amount::from_sat(tx_cancel_fee),
+            bitcoin::Amount::from_sat(1_000),
+        )
+        .next_message()
+    }
+
+    #[test]
+    fn accepts_sane_fees() {
+        alice()
+            .receive(message0_with_fees(1_000, 1_000))
+            .expect("setup to succeed");
+    }
+
+    #[test]
+    fn rejects_a_cancel_fee_larger_than_the_locked_amount() {
+        // Used to underflow `Amount` subtraction and abort the process.
+        alice()
+            .receive(message0_with_fees(BTC + 1, 1_000))
+            .expect_err("setup to fail");
+    }
+
+    #[test]
+    fn rejects_a_refund_fee_larger_than_the_locked_amount() {
+        alice()
+            .receive(message0_with_fees(1_000, BTC + 1))
+            .expect_err("setup to fail");
+    }
+
+    #[test]
+    fn rejects_fees_that_leave_a_dust_output() {
+        // tx_refund spends what tx_cancel leaves behind, so between them these
+        // two fees make the refund output unrelayable even though neither
+        // exceeds the locked amount on its own.
+        alice()
+            .receive(message0_with_fees(BTC / 2, BTC / 2 - 100))
+            .expect_err("setup to fail");
+    }
+}

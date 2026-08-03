@@ -348,4 +348,37 @@ dWWSQ0nRGt2hOPDO+35NKhQEjBQxPh/v7n0CAwEAAQJBAOGaBAyuw0ICyENy5NsO
         let rinsed = Seed::from_file(tmpfile).expect("Read from temp file");
         assert_eq!(seed.0, rinsed.0);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_file_is_not_readable_by_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmpfile = temp_dir().join("seed_permissions.pem");
+        let _ = fs::remove_file(&tmpfile);
+
+        Seed::random().unwrap().write_to(tmpfile.clone()).unwrap();
+
+        let mode = fs::metadata(&tmpfile).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_world_readable_seed_file_tightens_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmpfile = temp_dir().join("seed_loose_permissions.pem");
+        let _ = fs::remove_file(&tmpfile);
+
+        let seed = Seed::random().unwrap();
+        seed.write_to(tmpfile.clone()).unwrap();
+        fs::set_permissions(&tmpfile, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let rinsed = Seed::from_file(&tmpfile).unwrap();
+        assert_eq!(seed.0, rinsed.0);
+
+        let mode = fs::metadata(&tmpfile).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
 }

@@ -276,6 +276,33 @@ mod tests {
         result.expect_err("PSBT to be invalid");
     }
 
+    #[tokio::test]
+    async fn given_bob_pays_the_shared_output_twice_when_reconstructing_txlock_then_fails() {
+        let (A, B, wallet) = setup().await;
+        let agreed_amount = Amount::from_sat(10000);
+        let spending_fee = Amount::from_sat(1000);
+
+        let mut psbt = bob_make_psbt(A, B, &wallet, agreed_amount, spending_fee).await;
+        assert_eq!(psbt.unsigned_tx.output.len(), 2);
+
+        // Bob puts a dust output carrying the shared script in front of the one
+        // that pays the agreed amount. `lock_output_vout` picks the first output
+        // with that script, so accepting this would have us build every
+        // subsequent transaction against the dust output.
+        let shared_script = build_shared_output_descriptor(A.0, B.0)
+            .unwrap()
+            .script_pubkey();
+
+        psbt.unsigned_tx.output[0].script_pubkey = shared_script.clone();
+        psbt.unsigned_tx.output[0].value = Amount::from_sat(1);
+        psbt.unsigned_tx.output[1].script_pubkey = shared_script;
+        psbt.unsigned_tx.output[1].value = agreed_amount;
+
+        let result = TxLock::from_psbt(psbt, A, B, agreed_amount);
+
+        result.expect_err("PSBT to be invalid");
+    }
+
     proptest::proptest! {
         #[test]
         fn estimated_tx_lock_script_size_never_changes(a in crate::proptest::ecdsa_fun::point(), b in crate::proptest::ecdsa_fun::point()) {
