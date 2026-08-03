@@ -193,6 +193,9 @@ impl State0 {
             bail!("Bob's dleq proof doesn't verify")
         }
 
+        self.validate_fees(&msg)
+            .context("Bob proposed unusable transaction fees")?;
+
         let v = self.v_a + msg.v_b;
 
         Ok((
@@ -222,6 +225,82 @@ impl State0 {
             },
         ))
     }
+
+    /// Check that every Bitcoin transaction the protocol relies on can actually
+    /// be built and relayed with the fees agreed for this swap.
+    ///
+    /// Bob picks `tx_cancel_fee` and `tx_refund_fee` and we have to use them
+    /// verbatim. Without this check he can pick a fee larger than the locked
+    /// amount, in which case building the transaction aborts the process
+    /// (`bitcoin::Amount` subtraction panics on underflow), or a fee that
+    /// leaves a dust output that no node will relay, which would strand the
+    /// cancel/punish path.
+    fn validate_fees(&self, msg: &Message0) -> Result<()> {
+        let cancel_script =
+            crate::bitcoin::build_shared_output_descriptor(self.a.public().into(), msg.B.into())
+                .context("Failed to build the shared output descriptor")?
+                .script_pubkey();
+
+        let refund_script = msg.refund_address.script_pubkey();
+
+        // tx_cancel and tx_redeem spend the lock output.
+        let tx_cancel_amount = spendable_output_amount(
+            "cancel",
+            self.btc,
+            msg.tx_cancel_fee,
+            &cancel_script,
+        )?;
+        spendable_output_amount(
+            "redeem",
+            self.btc,
+            self.tx_redeem_fee,
+            &self.redeem_address.script_pubkey(),
+        )?;
+        // tx_early_refund also spends the lock output, but pays Bob's refund fee.
+        spendable_output_amount("early refund", self.btc, msg.tx_refund_fee, &refund_script)?;
+
+        // tx_refund and tx_punish spend the cancel output.
+        spendable_output_amount("refund", tx_cancel_amount, msg.tx_refund_fee, &refund_script)?;
+        spendable_output_amount(
+            "punish",
+            tx_cancel_amount,
+            self.tx_punish_fee,
+            &self.punish_address.script_pubkey(),
+        )?;
+
+        Ok(())
+    }
+}
+
+/// Subtract `fee` from `input` and check that the remainder is still large
+/// enough to be relayed when paid to `script`.
+fn spendable_output_amount(
+    name: &str,
+    input: bitcoin::Amount,
+    fee: bitcoin::Amount,
+    script: &::bitcoin::ScriptBuf,
+) -> Result<bitcoin::Amount> {
+    let output = input.checked_sub(fee).ok_or_else(|| {
+        anyhow!(
+            "Fee for the Bitcoin {} transaction ({}) exceeds the {} it spends",
+            name,
+            fee,
+            input
+        )
+    })?;
+
+    let dust_limit = script.minimal_non_dust();
+
+    if output < dust_limit {
+        bail!(
+            "Output of the Bitcoin {} transaction ({}) is below the dust limit of {}",
+            name,
+            output,
+            dust_limit
+        );
+    }
+
+    Ok(output)
 }
 
 #[derive(Clone, Debug)]
