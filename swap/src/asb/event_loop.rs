@@ -401,20 +401,57 @@ where
                                 continue;
                             }
 
-                            // If we are in either of these states, the punish timelock has expired
-                            // Bob cannot refund the Bitcoin anymore. We can publish tx_punish to redeem the Bitcoin.
-                            // Therefore it is safe to reveal s_a to let him redeem the Monero
-                            let State::Alice (AliceState::BtcPunished { state3, transfer_proof, .. } | AliceState::BtcPunishable { state3, transfer_proof, .. }) = swap_state else {
-                                tracing::warn!(
-                                    swap_id = %swap_id,
-                                    reason = "swap is in invalid state",
-                                    "Rejecting cooperative Monero redeem request"
-                                );
-                                if self.swarm.behaviour_mut().cooperative_xmr_redeem.send_response(channel, Rejected { swap_id, reason: CooperativeXmrRedeemRejectReason::SwapInvalidState }).is_err() {
-                                    tracing::error!(swap_id = %swap_id, "Failed to send rejection for cooperative Monero redeem request");
+                            // Revealing s_a lets Bob redeem the Monero, so we may only do it once
+                            // the Bitcoin is irrevocably ours. That is the case exactly when
+                            // tx_punish is final: an expired punish timelock alone is not enough,
+                            // because tx_refund stays spendable by Bob for as long as tx_punish has
+                            // not confirmed. Handing out s_a before that lets him take both sides.
+                            //
+                            // `BtcPunished` is only reached after we saw tx_punish reach finality,
+                            // so we trust it. `BtcPunishable` says nothing about tx_punish, and we
+                            // also stay in it if we crashed midway through punishing, so we have to
+                            // ask the blockchain.
+                            let (state3, transfer_proof, verify_punish_onchain) = match swap_state {
+                                State::Alice(AliceState::BtcPunished { state3, transfer_proof }) => {
+                                    (state3, transfer_proof, false)
                                 }
-                                continue;
+                                State::Alice(AliceState::BtcPunishable { state3, transfer_proof, .. }) => {
+                                    (state3, transfer_proof, true)
+                                }
+                                _ => {
+                                    tracing::warn!(
+                                        swap_id = %swap_id,
+                                        reason = "swap is in invalid state",
+                                        "Rejecting cooperative Monero redeem request"
+                                    );
+                                    if self.swarm.behaviour_mut().cooperative_xmr_redeem.send_response(channel, Rejected { swap_id, reason: CooperativeXmrRedeemRejectReason::SwapInvalidState }).is_err() {
+                                        tracing::error!(swap_id = %swap_id, "Failed to send rejection for cooperative Monero redeem request");
+                                    }
+                                    continue;
+                                }
                             };
+
+                            if verify_punish_onchain {
+                                let punish_status = state3.punish_tx_status(self.bitcoin_wallet.as_ref()).await;
+
+                                let is_final = matches!(
+                                    &punish_status,
+                                    Ok(status) if status.is_confirmed_with(self.env_config.bitcoin_finality_confirmations)
+                                );
+
+                                if !is_final {
+                                    tracing::warn!(
+                                        swap_id = %swap_id,
+                                        ?punish_status,
+                                        reason = "punish transaction is not final yet",
+                                        "Rejecting cooperative Monero redeem request"
+                                    );
+                                    if self.swarm.behaviour_mut().cooperative_xmr_redeem.send_response(channel, Rejected { swap_id, reason: CooperativeXmrRedeemRejectReason::SwapInvalidState }).is_err() {
+                                        tracing::error!(swap_id = %swap_id, "Failed to send rejection for cooperative Monero redeem request");
+                                    }
+                                    continue;
+                                }
+                            }
 
                             if self.swarm.behaviour_mut().cooperative_xmr_redeem.send_response(channel, Fullfilled { swap_id, s_a: state3.s_a, lock_transfer_proof: transfer_proof }).is_err() {
                                 tracing::error!(peer = %peer, "Failed to respond to cooperative XMR redeem request");

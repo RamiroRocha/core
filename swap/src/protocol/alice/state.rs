@@ -1,3 +1,4 @@
+use crate::bitcoin::wallet::ScriptStatus;
 use crate::bitcoin::{
     current_epoch, CancelTimelock, ExpiredTimelocks, PunishTimelock, Transaction, TxCancel,
     TxEarlyRefund, TxPunish, TxRedeem, TxRefund, Txid,
@@ -738,6 +739,14 @@ impl State3 {
             self.punish_timelock,
             self.tx_punish_fee,
         )
+    }
+
+    /// Look up on-chain how far tx_punish has come along.
+    pub async fn punish_tx_status(&self, bitcoin_wallet: &bitcoin::Wallet) -> Result<ScriptStatus> {
+        bitcoin_wallet
+            .status_of_script(&self.tx_punish())
+            .await
+            .context("Failed to fetch the status of the Bitcoin punish transaction")
     }
 
     pub async fn watch_for_btc_tx_refund(
