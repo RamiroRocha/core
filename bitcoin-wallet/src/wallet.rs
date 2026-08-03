@@ -1957,6 +1957,23 @@ impl Client {
                                 )
                             })?;
 
+                        // Callers identify transactions purely by the txid they asked
+                        // for and then act on the contents, up to extracting Monero
+                        // keys from witness signatures. Answering with a different
+                        // transaction is either a broken or a malicious server, so
+                        // treat it as a server failure rather than an answer: that way
+                        // the remaining servers still get to decide the outcome.
+                        let received_txid = tx.compute_txid();
+                        if received_txid != txid {
+                            return Err(bdk_electrum::electrum_client::Error::Protocol(
+                                format!(
+                                    "server returned transaction {} when asked for {}",
+                                    received_txid, txid
+                                )
+                                .into(),
+                            ));
+                        }
+
                         Ok(Some(tx))
                     }
                     // A recognized "not found" is a valid answer, not a server failure

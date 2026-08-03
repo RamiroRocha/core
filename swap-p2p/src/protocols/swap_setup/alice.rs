@@ -598,19 +598,37 @@ async fn run_swap_setup(
 
     let xmr = converted_result?;
 
-    let state0 = State0::new(
-        request.btc,
-        xmr,
-        btc_amnesty_amount,
-        env_config,
-        wallet_snapshot.redeem_address,
-        wallet_snapshot.punish_address,
-        wallet_snapshot.redeem_fee,
-        wallet_snapshot.punish_fee,
-        wallet_snapshot.withhold_fee,
-        should_burn_on_refund,
-        &mut rand::thread_rng(),
-    );
+    // Building State0 proves a cross-curve DLEQ statement, which takes tens of
+    // milliseconds of pure CPU. This future is polled by the connection handler
+    // inside the swarm, which the ASB drives from its event loop, so doing it
+    // inline lets anyone who opens a swap setup stall every other swap and every
+    // other connection. Hand it to the blocking pool instead.
+    let state0 = {
+        let btc = request.btc;
+        let redeem_address = wallet_snapshot.redeem_address.clone();
+        let punish_address = wallet_snapshot.punish_address.clone();
+        let redeem_fee = wallet_snapshot.redeem_fee;
+        let punish_fee = wallet_snapshot.punish_fee;
+        let withhold_fee = wallet_snapshot.withhold_fee;
+
+        tokio::task::spawn_blocking(move || {
+            State0::new(
+                btc,
+                xmr,
+                btc_amnesty_amount,
+                env_config,
+                redeem_address,
+                punish_address,
+                redeem_fee,
+                punish_fee,
+                withhold_fee,
+                should_burn_on_refund,
+                &mut rand::thread_rng(),
+            )
+        })
+        .await
+        .context("Failed to build state0")?
+    };
 
     let message0 = swap_setup::read_cbor_message::<Message0>(&mut substream)
         .await
@@ -670,8 +688,11 @@ async fn run_swap_setup(
         return Err(sanity_err).context("Amnesty sanity check failed");
     }
 
-    let (swap_id, state1) = state0
-        .receive(message0)
+    // Verifying Bob's cross-curve DLEQ proof is as expensive as producing our own,
+    // and it is driven by data he chose, so keep it off the event loop too.
+    let (swap_id, state1) = tokio::task::spawn_blocking(move || state0.receive(message0))
+        .await
+        .context("Failed to verify message0")?
         .context("Failed to transition state0 -> state1 using message0")?;
 
     tracing::debug!(%swap_id, "Swap setup transition: State0 -> State1 (received Message0)");

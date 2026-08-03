@@ -79,6 +79,22 @@ pub enum SwapSetupError {
         proposed: bitcoin::Amount,
         our_estimate: bitcoin::Amount,
     },
+    #[error(
+        "The Bitcoin {transaction} transaction spends {input}, which does not cover the {required} it has to pay"
+    )]
+    TransactionUnderfunded {
+        transaction: String,
+        input: bitcoin::Amount,
+        required: bitcoin::Amount,
+    },
+    #[error(
+        "The output of the Bitcoin {transaction} transaction ({output}) is below the dust limit of {dust_limit}"
+    )]
+    TransactionOutputIsDust {
+        transaction: String,
+        output: bitcoin::Amount,
+        dust_limit: bitcoin::Amount,
+    },
 }
 
 impl From<swap_machine::common::SanityCheckError> for SwapSetupError {
@@ -111,6 +127,24 @@ impl From<swap_machine::common::SanityCheckError> for SwapSetupError {
             } => SwapSetupError::TransactionFeeTooHigh {
                 proposed,
                 our_estimate,
+            },
+            swap_machine::common::SanityCheckError::TransactionUnderfunded {
+                transaction,
+                input,
+                required,
+            } => SwapSetupError::TransactionUnderfunded {
+                transaction: transaction.to_string(),
+                input,
+                required,
+            },
+            swap_machine::common::SanityCheckError::TransactionOutputIsDust {
+                transaction,
+                output,
+                dust_limit,
+            } => SwapSetupError::TransactionOutputIsDust {
+                transaction: transaction.to_string(),
+                output,
+                dust_limit,
             },
         }
     }

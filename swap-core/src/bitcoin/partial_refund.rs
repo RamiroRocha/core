@@ -44,7 +44,7 @@ impl TxPartialRefund {
             &amnesty_output_descriptor,
             amnesty_amount,
             spending_fee,
-        );
+        )?;
 
         let digest = SighashCache::new(&tx_refund)
             .p2wsh_signature_hash(
@@ -125,19 +125,22 @@ impl TxPartialRefund {
         &self,
         burn_output_descriptor: &Descriptor<::bitcoin::PublicKey>,
         spending_fee: Amount,
-    ) -> Transaction {
+    ) -> Result<Transaction> {
         use ::bitcoin::{
             Sequence, TxIn, TxOut, locktime::absolute::LockTime as PackedLockTime,
             transaction::Version,
         };
 
-        // TODO: Handle case where fee >= amnesty_amount more gracefully
-        assert!(
-            self.anti_spam_deposit() > spending_fee,
-            "Burn spend fee ({}) must be less than amnesty amount ({})",
-            spending_fee,
-            self.anti_spam_deposit()
-        );
+        let burn_amount = self
+            .anti_spam_deposit()
+            .checked_sub(spending_fee)
+            .with_context(|| {
+                format!(
+                    "Withhold fee ({}) exceeds the anti-spam deposit ({})",
+                    spending_fee,
+                    self.anti_spam_deposit()
+                )
+            })?;
 
         let tx_in = TxIn {
             previous_output: self.ani_spam_deposit_outpoint(),
@@ -147,16 +150,16 @@ impl TxPartialRefund {
         };
 
         let tx_out = TxOut {
-            value: self.anti_spam_deposit() - spending_fee,
+            value: burn_amount,
             script_pubkey: burn_output_descriptor.script_pubkey(),
         };
 
-        Transaction {
+        Ok(Transaction {
             version: Version(2),
             lock_time: PackedLockTime::from_height(0).expect("0 to be below lock time threshold"),
             input: vec![tx_in],
             output: vec![tx_out],
-        }
+        })
     }
 
     pub fn add_signatures(

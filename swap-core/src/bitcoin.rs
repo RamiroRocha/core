@@ -287,7 +287,11 @@ pub fn current_epoch(
 
 // Transform the ecdsa der signature bytes into a secp256kfun ecdsa signature type.
 pub fn extract_ecdsa_sig(sig: &[u8]) -> Result<Signature> {
-    let data = &sig[..sig.len() - 1];
+    // The trailing byte is the sighash flag. Witness stacks are attacker-controlled
+    // data, and an element may legitimately be empty, so we must not index blindly.
+    let (_sighash_flag, data) = sig
+        .split_last()
+        .context("signature in witness stack is empty")?;
     let sig = ecdsa::Signature::from_der(data)?.serialize_compact();
     Signature::from_bytes(sig).ok_or(anyhow::anyhow!("invalid signature"))
 }
@@ -320,6 +324,28 @@ mod tests {
     use proptest::prelude::*;
     use tracing::level_filters::LevelFilter;
     use tracing_ext::capture_logs;
+
+    #[test]
+    fn extracting_a_signature_from_an_empty_witness_element_fails_without_panicking() {
+        // Witness stacks reach us from the chain, and an element may legitimately
+        // be empty, so this must be an error rather than an out-of-bounds index.
+        let error = extract_ecdsa_sig(&[]).unwrap_err();
+
+        assert!(
+            error.to_string().contains("empty"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn extracting_a_signature_from_a_sighash_flag_alone_fails_without_panicking() {
+        let error = extract_ecdsa_sig(&[EcdsaSighashType::All.to_u32() as u8]).unwrap_err();
+
+        assert!(
+            !error.to_string().is_empty(),
+            "expected a descriptive error, got: {error:#}"
+        );
+    }
 
     #[test]
     fn given_depth_0_should_meet_confirmation_target_one() {

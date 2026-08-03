@@ -102,6 +102,11 @@ impl Seed {
 
         tracing::debug!("Reading in seed from {}", file.display());
 
+        // Seed files written by earlier versions inherited the umask, which
+        // normally leaves them readable by everyone on the machine. Tighten them
+        // now that we know where the file is.
+        restrict_to_owner(file)?;
+
         Self::from_pem(pem)
     }
 
@@ -127,11 +132,54 @@ impl Seed {
 
         let pem_string = encode(&pem);
 
-        let mut file = File::create(seed_file)?;
+        let mut file = create_owner_only(&seed_file)?;
         file.write_all(pem_string.as_bytes())?;
 
         Ok(())
     }
+}
+
+/// Create (or truncate) a file that only its owner may read or write.
+///
+/// The root seed derives every key the daemon owns, so it must not be left
+/// readable by other users on the machine the way the umask default would.
+fn create_owner_only(path: &Path) -> Result<File, io::Error> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    options.open(path)
+}
+
+/// Drop any group or world permission bits from an existing file.
+fn restrict_to_owner(path: &Path) -> Result<(), io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path)?.permissions();
+        let mode = permissions.mode();
+
+        if mode & 0o077 != 0 {
+            permissions.set_mode(mode & 0o700);
+            fs::set_permissions(path, permissions)?;
+
+            tracing::info!(
+                path = %path.display(),
+                "Tightened permissions of the seed file so that only its owner can read it"
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = path;
+
+    Ok(())
 }
 
 impl bitcoin_wallet::BitcoinWalletSeed for Seed {
@@ -275,5 +323,63 @@ dWWSQ0nRGt2hOPDO+35NKhQEjBQxPh/v7n0CAwEAAQJBAOGaBAyuw0ICyENy5NsO
 
         let rinsed = Seed::from_file(tmpfile).expect("Read from temp file");
         assert_eq!(seed.0, rinsed.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_seed_file_is_not_readable_by_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let seed_file = dir.path().join("seed.pem");
+
+        Seed::random()
+            .unwrap()
+            .write_to(seed_file.clone())
+            .expect("to write the seed");
+
+        let mode = fs::metadata(&seed_file)
+            .expect("to read the seed file metadata")
+            .permissions()
+            .mode();
+
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "seed file should only be readable by its owner, got {:o}",
+            mode & 0o777
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_world_readable_seed_file_tightens_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let seed_file = dir.path().join("seed.pem");
+
+        let seed = Seed::random().unwrap();
+        seed.write_to(seed_file.clone())
+            .expect("to write the seed");
+
+        // Emulate a seed file left behind by a version that inherited the umask.
+        fs::set_permissions(&seed_file, fs::Permissions::from_mode(0o644))
+            .expect("to loosen the permissions");
+
+        let read_back = Seed::from_file(&seed_file).expect("to read the seed back");
+        assert_eq!(seed.0, read_back.0);
+
+        let mode = fs::metadata(&seed_file)
+            .expect("to read the seed file metadata")
+            .permissions()
+            .mode();
+
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "reading the seed should have dropped group and world permissions, got {:o}",
+            mode & 0o777
+        );
     }
 }
