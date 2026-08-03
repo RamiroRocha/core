@@ -715,28 +715,104 @@ pub(crate) fn has_already_processed_enc_sig(state: &AliceState) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    const LOCK_ADDRESS: &str = "44Ato7HveWidJYUAVw5QffEcEtSH1DwzSP3FPPkHxNAS4LX9CqgucphTisH978FLHE34YNEx7FcbBfQLQUU8m3NUC4VqsRa";
+    const TIP_ADDRESS: &str = "53gEuGZUhP9JMEBZoGaFNzhwEgiG7hwQdMCqFxiyiTeFPmkbt1mAoNybEUvYBKHcnrSgxnVWgZsTvRBaHBNXPa8tHiCU51a";
+
+    /// One whole XMR, in piconero.
+    const ONE_XMR: u64 = 1_000_000_000_000;
+
+    fn destinations(
+        lock_amount_piconero: u64,
+        ratio: Decimal,
+    ) -> Vec<(::monero::Address, ::monero::Amount)> {
+        build_transfer_destinations(
+            LOCK_ADDRESS.parse().unwrap(),
+            ::monero::Amount::from_pico(lock_amount_piconero),
+            TipConfig {
+                ratio,
+                address: TIP_ADDRESS.parse().unwrap(),
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_build_transfer_destinations_without_tip() {
-        todo!("implement once unit tests compile again")
+        let destinations = destinations(ONE_XMR, Decimal::ZERO);
+
+        assert_eq!(
+            destinations,
+            vec![(
+                LOCK_ADDRESS.parse().unwrap(),
+                ::monero::Amount::from_pico(ONE_XMR)
+            )]
+        );
     }
 
     #[test]
     fn test_build_transfer_destinations_with_tip() {
-        todo!("implement once unit tests compile again")
+        let destinations = destinations(ONE_XMR, dec!(0.01));
+
+        assert_eq!(
+            destinations,
+            vec![
+                (
+                    LOCK_ADDRESS.parse().unwrap(),
+                    ::monero::Amount::from_pico(ONE_XMR)
+                ),
+                (
+                    TIP_ADDRESS.parse().unwrap(),
+                    ::monero::Amount::from_pico(ONE_XMR / 100)
+                )
+            ]
+        );
     }
 
     #[test]
     fn test_build_transfer_destinations_with_small_tip() {
-        todo!("implement once unit tests compile again")
+        // 10_000_000 piconero, below the 30_000_000 worth paying for.
+        let destinations = destinations(ONE_XMR, dec!(0.00001));
+
+        assert_eq!(
+            destinations,
+            vec![(
+                LOCK_ADDRESS.parse().unwrap(),
+                ::monero::Amount::from_pico(ONE_XMR)
+            )]
+        );
     }
 
     #[test]
     fn test_build_transfer_destinations_with_zero_tip() {
-        todo!("implement once unit tests compile again")
+        // A non-zero ratio of nothing is still nothing.
+        let destinations = destinations(0, dec!(0.01));
+
+        assert_eq!(
+            destinations,
+            vec![(LOCK_ADDRESS.parse().unwrap(), ::monero::Amount::from_pico(0))]
+        );
     }
 
     #[test]
     fn test_build_transfer_destinations_with_fractional_tip() {
-        todo!("implement once unit tests compile again")
+        // Half of an odd number of piconero, so the tip has to be rounded down.
+        let destinations = destinations(ONE_XMR + 1, dec!(0.5));
+
+        assert_eq!(
+            destinations,
+            vec![
+                (
+                    LOCK_ADDRESS.parse().unwrap(),
+                    ::monero::Amount::from_pico(ONE_XMR + 1)
+                ),
+                (
+                    TIP_ADDRESS.parse().unwrap(),
+                    ::monero::Amount::from_pico(ONE_XMR / 2)
+                )
+            ]
+        );
     }
 }

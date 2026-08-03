@@ -1061,6 +1061,7 @@ mod tests {
     use super::*;
 
     use crate::monero::Amount;
+    use rust_decimal_macros::dec;
 
     #[tokio::test]
     async fn test_unreserved_monero_balance_with_no_reserved_amounts() {
@@ -1339,7 +1340,44 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_quote_with_developer_tip() {
-        todo!("implement once unit tests compile again")
+        // A tip rides along as an extra output on the lock transaction, so
+        // locking X costs X * (1 + tip). The balance we can quote against
+        // shrinks accordingly.
+        let min_buy = bitcoin::Amount::from_sat(1);
+        let max_buy = bitcoin::Amount::from_btc(100.0).unwrap();
+        let rate = FixedRate::default();
+        let balance = monero::Amount::from_monero(1.0).unwrap();
+
+        async fn quote(
+            min_buy: bitcoin::Amount,
+            max_buy: bitcoin::Amount,
+            rate: FixedRate,
+            balance: monero::Amount,
+            developer_tip: Decimal,
+        ) -> BidQuote {
+            let reserved_items: Vec<MockReservedItem> = vec![];
+
+            *make_quote(
+                min_buy,
+                max_buy,
+                rate,
+                || async { Ok(balance) },
+                || async { Ok(reserved_items) },
+                developer_tip,
+            )
+            .await
+            .unwrap()
+        }
+
+        let without_tip = quote(min_buy, max_buy, rate.clone(), balance, Decimal::ZERO).await;
+        let with_tip = quote(min_buy, max_buy, rate, balance, dec!(0.01)).await;
+
+        // Both are limited by the balance rather than by max_buy.
+        assert!(without_tip.max_quantity < max_buy);
+        assert!(with_tip.max_quantity < without_tip.max_quantity);
+
+        // The tip does not change the price we quote.
+        assert_eq!(with_tip.price, without_tip.price);
     }
 
     // Mock struct for testing

@@ -9,8 +9,9 @@ use tracing_subscriber::fmt::MakeWriter;
 /// Setup tracing with a capturing writer, allowing assertions on the log
 /// messages.
 ///
-/// Time and ANSI are disabled to make the output more predictable and
-/// readable.
+/// Time, ANSI and source locations are disabled to make the output more
+/// predictable and readable. Source locations in particular would move
+/// whenever the file under test is edited.
 pub fn capture_logs(min_level: LevelFilter) -> MakeCapturingWriter {
     let make_writer = MakeCapturingWriter::default();
 
@@ -18,8 +19,6 @@ pub fn capture_logs(min_level: LevelFilter) -> MakeCapturingWriter {
         tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
-            .with_file(true)
-            .with_line_number(true)
             .with_writer(make_writer.clone())
             .with_env_filter(format!("{}", min_level))
             .finish(),
