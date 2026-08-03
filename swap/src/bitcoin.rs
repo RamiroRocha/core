@@ -350,7 +350,11 @@ pub mod bitcoin_address {
 
 // Transform the ecdsa der signature bytes into a secp256kfun ecdsa signature type.
 pub fn extract_ecdsa_sig(sig: &[u8]) -> Result<Signature> {
-    let data = &sig[..sig.len() - 1];
+    // The last byte is the sighash flag, the rest is the DER encoded signature.
+    // The witness we parse this from comes off the wire, so it may be empty.
+    let (_sighash_flag, data) = sig
+        .split_last()
+        .context("signature in witness stack is empty")?;
     let sig = ecdsa::Signature::from_der(data)?.serialize_compact();
     Signature::from_bytes(sig).ok_or(anyhow::anyhow!("invalid signature"))
 }

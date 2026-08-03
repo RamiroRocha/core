@@ -150,7 +150,7 @@ mod tests {
             )
             .create();
 
-        let url = format!("http://{}", server.url());
+        let url = server.url();
 
         let client = reqwest::Client::new();
         let result = MoneroDaemon::new(url, Network::Mainnet)
@@ -181,7 +181,7 @@ mod tests {
             )
             .create();
 
-        let url = format!("http://{}", server.url());
+        let url = server.url();
 
         let client = reqwest::Client::new();
         let result = MoneroDaemon::new(url, Network::Stagenet)
@@ -212,7 +212,7 @@ mod tests {
             )
             .create();
 
-        let url = format!("http://{}", server.url());
+        let url = server.url();
 
         let client = reqwest::Client::new();
         let result = MoneroDaemon::new(url, Network::Mainnet)

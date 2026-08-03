@@ -1,3 +1,4 @@
+use crate::bitcoin::wallet::ScriptStatus;
 use crate::bitcoin::{
     current_epoch, CancelTimelock, ExpiredTimelocks, PunishTimelock, Transaction, TxCancel,
     TxEarlyRefund, TxPunish, TxRedeem, TxRefund, Txid,
@@ -193,6 +194,9 @@ impl State0 {
             bail!("Bob's dleq proof doesn't verify")
         }
 
+        self.validate_fees(&msg)
+            .context("Bob proposed unusable transaction fees")?;
+
         let v = self.v_a + msg.v_b;
 
         Ok((
@@ -222,6 +226,82 @@ impl State0 {
             },
         ))
     }
+
+    /// Check that every Bitcoin transaction the protocol relies on can actually
+    /// be built and relayed with the fees agreed for this swap.
+    ///
+    /// Bob picks `tx_cancel_fee` and `tx_refund_fee` and we have to use them
+    /// verbatim. Without this check he can pick a fee larger than the locked
+    /// amount, in which case building the transaction aborts the process
+    /// (`bitcoin::Amount` subtraction panics on underflow), or a fee that
+    /// leaves a dust output that no node will relay, which would strand the
+    /// cancel/punish path.
+    fn validate_fees(&self, msg: &Message0) -> Result<()> {
+        let cancel_script =
+            crate::bitcoin::build_shared_output_descriptor(self.a.public().into(), msg.B.into())
+                .context("Failed to build the shared output descriptor")?
+                .script_pubkey();
+
+        let refund_script = msg.refund_address.script_pubkey();
+
+        // tx_cancel and tx_redeem spend the lock output.
+        let tx_cancel_amount = spendable_output_amount(
+            "cancel",
+            self.btc,
+            msg.tx_cancel_fee,
+            &cancel_script,
+        )?;
+        spendable_output_amount(
+            "redeem",
+            self.btc,
+            self.tx_redeem_fee,
+            &self.redeem_address.script_pubkey(),
+        )?;
+        // tx_early_refund also spends the lock output, but pays Bob's refund fee.
+        spendable_output_amount("early refund", self.btc, msg.tx_refund_fee, &refund_script)?;
+
+        // tx_refund and tx_punish spend the cancel output.
+        spendable_output_amount("refund", tx_cancel_amount, msg.tx_refund_fee, &refund_script)?;
+        spendable_output_amount(
+            "punish",
+            tx_cancel_amount,
+            self.tx_punish_fee,
+            &self.punish_address.script_pubkey(),
+        )?;
+
+        Ok(())
+    }
+}
+
+/// Subtract `fee` from `input` and check that the remainder is still large
+/// enough to be relayed when paid to `script`.
+fn spendable_output_amount(
+    name: &str,
+    input: bitcoin::Amount,
+    fee: bitcoin::Amount,
+    script: &::bitcoin::ScriptBuf,
+) -> Result<bitcoin::Amount> {
+    let output = input.checked_sub(fee).ok_or_else(|| {
+        anyhow!(
+            "Fee for the Bitcoin {} transaction ({}) exceeds the {} it spends",
+            name,
+            fee,
+            input
+        )
+    })?;
+
+    let dust_limit = script.minimal_non_dust();
+
+    if output < dust_limit {
+        bail!(
+            "Output of the Bitcoin {} transaction ({}) is below the dust limit of {}",
+            name,
+            output,
+            dust_limit
+        );
+    }
+
+    Ok(output)
 }
 
 #[derive(Clone, Debug)]
@@ -661,6 +741,14 @@ impl State3 {
         )
     }
 
+    /// Look up on-chain how far tx_punish has come along.
+    pub async fn punish_tx_status(&self, bitcoin_wallet: &bitcoin::Wallet) -> Result<ScriptStatus> {
+        bitcoin_wallet
+            .status_of_script(&self.tx_punish())
+            .await
+            .context("Failed to fetch the status of the Bitcoin punish transaction")
+    }
+
     pub async fn watch_for_btc_tx_refund(
         &self,
         bitcoin_wallet: &bitcoin::Wallet,
@@ -707,5 +795,85 @@ impl ReservesMonero for AliceState {
             // or we can be sure that we don't have to lock our Monero in the future
             _ => monero::Amount::ZERO,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::bob;
+    use ::bitcoin::address::NetworkUnchecked;
+    use swap_env::env::{GetConfig, Regtest};
+
+    const BTC: u64 = 100_000;
+
+    fn address() -> bitcoin::Address {
+        "bcrt1q08pfqpsyrt7acllzyjm8q5qsz5capvyahm49rw"
+            .parse::<::bitcoin::Address<NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked()
+    }
+
+    fn alice() -> State0 {
+        State0::new(
+            bitcoin::Amount::from_sat(BTC),
+            monero::Amount::from_piconero(1_000_000),
+            Regtest::get_config(),
+            address(),
+            address(),
+            bitcoin::Amount::from_sat(1_000),
+            bitcoin::Amount::from_sat(1_000),
+            &mut rand::thread_rng(),
+        )
+    }
+
+    /// Bob's first message, with the two fees he gets to choose.
+    fn message0_with_fees(tx_cancel_fee: u64, tx_refund_fee: u64) -> Message0 {
+        bob::State0::new(
+            Uuid::new_v4(),
+            &mut rand::thread_rng(),
+            bitcoin::Amount::from_sat(BTC),
+            monero::Amount::from_piconero(1_000_000),
+            Regtest::get_config().bitcoin_cancel_timelock.into(),
+            Regtest::get_config().bitcoin_punish_timelock.into(),
+            address(),
+            1,
+            bitcoin::Amount::from_sat(tx_refund_fee),
+            bitcoin::Amount::from_sat(tx_cancel_fee),
+            bitcoin::Amount::from_sat(1_000),
+        )
+        .next_message()
+    }
+
+    #[test]
+    fn accepts_sane_fees() {
+        alice()
+            .receive(message0_with_fees(1_000, 1_000))
+            .expect("setup to succeed");
+    }
+
+    #[test]
+    fn rejects_a_cancel_fee_larger_than_the_locked_amount() {
+        // Used to underflow `Amount` subtraction and abort the process.
+        alice()
+            .receive(message0_with_fees(BTC + 1, 1_000))
+            .expect_err("setup to fail");
+    }
+
+    #[test]
+    fn rejects_a_refund_fee_larger_than_the_locked_amount() {
+        alice()
+            .receive(message0_with_fees(1_000, BTC + 1))
+            .expect_err("setup to fail");
+    }
+
+    #[test]
+    fn rejects_fees_that_leave_a_dust_output() {
+        // tx_refund spends what tx_cancel leaves behind, so between them these
+        // two fees make the refund output unrelayable even though neither
+        // exceeds the locked amount on its own.
+        alice()
+            .receive(message0_with_fees(BTC / 2, BTC / 2 - 100))
+            .expect_err("setup to fail");
     }
 }

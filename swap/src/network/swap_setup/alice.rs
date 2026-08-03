@@ -412,23 +412,41 @@ where
 
                     let xmr = converted_result?;
 
-                    let state0 = State0::new(
-                        request.btc,
-                        xmr,
-                        env_config,
-                        wallet_snapshot.redeem_address,
-                        wallet_snapshot.punish_address,
-                        wallet_snapshot.redeem_fee,
-                        wallet_snapshot.punish_fee,
-                        &mut rand::thread_rng(),
-                    );
+                    // Building State0 proves a cross-curve DLEQ statement and
+                    // receiving Message0 verifies Bob's. Both take tens of
+                    // milliseconds, and this future is polled by the swarm on the
+                    // ASB's event loop, so running them inline lets anyone who
+                    // opens a swap setup stall every other swap. Hand them to the
+                    // blocking pool instead.
+                    let redeem_address = wallet_snapshot.redeem_address;
+                    let punish_address = wallet_snapshot.punish_address;
+                    let redeem_fee = wallet_snapshot.redeem_fee;
+                    let punish_fee = wallet_snapshot.punish_fee;
+                    let btc = request.btc;
+
+                    let state0 = tokio::task::spawn_blocking(move || {
+                        State0::new(
+                            btc,
+                            xmr,
+                            env_config,
+                            redeem_address,
+                            punish_address,
+                            redeem_fee,
+                            punish_fee,
+                            &mut rand::thread_rng(),
+                        )
+                    })
+                    .await
+                    .context("Failed to build state0")?;
 
                     let message0 = swap_setup::read_cbor_message::<Message0>(&mut substream)
                         .await
                         .context("Failed to read message0")?;
-                    let (swap_id, state1) = state0
-                        .receive(message0)
-                        .context("Failed to transition state0 -> state1 using message0")?;
+                    let (swap_id, state1) =
+                        tokio::task::spawn_blocking(move || state0.receive(message0))
+                            .await
+                            .context("Failed to verify message0")?
+                            .context("Failed to transition state0 -> state1 using message0")?;
 
                     swap_setup::write_cbor_message(&mut substream, state1.next_message())
                         .await
