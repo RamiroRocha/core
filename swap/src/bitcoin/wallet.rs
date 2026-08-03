@@ -1928,6 +1928,19 @@ impl Client {
             .await
         {
             Ok(tx) => {
+                // We ask for a transaction by id, so a server that answers with a
+                // different one is either broken or malicious. We must not act on
+                // it: callers extract adaptor signatures from the transactions
+                // returned here to recover Monero keys.
+                let received_txid = tx.compute_txid();
+                if received_txid != txid {
+                    bail!(
+                        "Electrum server returned transaction {} when we asked for {}",
+                        received_txid,
+                        txid
+                    );
+                }
+
                 let tx = Arc::new(tx);
                 // Note: Perhaps it is better to only populate caches of the Electrum nodes
                 // that accepted our transaction?
