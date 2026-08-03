@@ -59,37 +59,42 @@ impl TxLock {
         B: PublicKey,
         btc: Amount,
     ) -> Result<Self> {
-        let shared_output_candidate = match psbt.unsigned_tx.output.as_slice() {
-            [shared_output_candidate, _] if shared_output_candidate.value == btc => {
-                shared_output_candidate
-            }
-            [_, shared_output_candidate] if shared_output_candidate.value == btc => {
-                shared_output_candidate
-            }
-            // A single output is possible if Bob funds without any change necessary
-            [shared_output_candidate] if shared_output_candidate.value == btc => {
-                shared_output_candidate
-            }
-            [_, _] => {
-                bail!("Neither of the two provided outputs pays the right amount!");
-            }
-            [_] => {
-                bail!("The provided output does not pay the right amount!");
-            }
-            other => {
-                let num_outputs = other.len();
-                bail!(
-                    "PSBT has {} outputs, expected one or two. Something is fishy!",
-                    num_outputs
-                );
-            }
-        };
+        let outputs = psbt.unsigned_tx.output.as_slice();
+
+        // One output is possible if Bob funds without any change necessary,
+        // two if he needs a change output.
+        if outputs.is_empty() || outputs.len() > 2 {
+            bail!(
+                "PSBT has {} outputs, expected one or two. Something is fishy!",
+                outputs.len()
+            );
+        }
 
         let descriptor = build_shared_output_descriptor(A.0, B.0)?;
         let legit_shared_output_script = descriptor.script_pubkey();
 
-        if shared_output_candidate.script_pubkey != legit_shared_output_script {
-            bail!("Output script is not a shared output")
+        // `lock_output_vout` resolves the outpoint we spend by searching for the
+        // first output with this script, so a PSBT that pays to the shared script
+        // more than once would let Bob decide that we build all our transactions
+        // against a different output than the one we validated here.
+        let mut shared_outputs = outputs
+            .iter()
+            .filter(|output| output.script_pubkey == legit_shared_output_script);
+
+        let shared_output = shared_outputs
+            .next()
+            .context("None of the outputs is a shared output")?;
+
+        if shared_outputs.next().is_some() {
+            bail!("PSBT pays to the shared output more than once. Something is fishy!");
+        }
+
+        if shared_output.value != btc {
+            bail!(
+                "The shared output pays {} but we agreed on {}",
+                shared_output.value,
+                btc
+            );
         }
 
         Ok(TxLock {
