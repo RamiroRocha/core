@@ -316,6 +316,31 @@ impl State0 {
             bail!("Bob's dleq proof doesn't verify")
         }
 
+        // Bob proposes most of the fees and we have to use them verbatim for the
+        // rest of the swap. Make sure the transactions they pay for can all be
+        // built and relayed before we commit to anything, because building them
+        // with fees that exceed what they spend panics.
+        crate::common::sanity_check_transaction_budget(
+            self.btc,
+            self.btc_amnesty_amount.unwrap_or(bitcoin::Amount::ZERO),
+            &crate::common::TransactionFees {
+                tx_cancel_fee: msg.tx_cancel_fee,
+                tx_redeem_fee: self.tx_redeem_fee,
+                tx_punish_fee: self.tx_punish_fee,
+                tx_refund_fee: msg.tx_refund_fee,
+                tx_partial_refund_fee: msg.tx_partial_refund_fee,
+                tx_reclaim_fee: msg.tx_reclaim_fee,
+                tx_withhold_fee: self.tx_withhold_fee.unwrap_or(bitcoin::Amount::ZERO),
+                tx_mercy_fee: msg.tx_mercy_fee,
+            },
+            &crate::common::TransactionScripts {
+                refund: msg.refund_address.script_pubkey(),
+                redeem: self.redeem_address.script_pubkey(),
+                punish: self.punish_address.script_pubkey(),
+            },
+        )
+        .context("Bob proposed transaction fees we cannot build a swap with")?;
+
         let v = self.v_a + msg.v_b;
 
         Ok((

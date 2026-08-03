@@ -191,6 +191,22 @@ pub enum SanityCheckError {
         proposed: bitcoin::Amount,
         our_estimate: bitcoin::Amount,
     },
+    #[error(
+        "The Bitcoin {transaction} transaction spends {input}, which does not cover the {required} it has to pay"
+    )]
+    TransactionUnderfunded {
+        transaction: &'static str,
+        input: bitcoin::Amount,
+        required: bitcoin::Amount,
+    },
+    #[error(
+        "The output of the Bitcoin {transaction} transaction ({output}) is below the dust limit of {dust_limit}"
+    )]
+    TransactionOutputIsDust {
+        transaction: &'static str,
+        output: bitcoin::Amount,
+        dust_limit: bitcoin::Amount,
+    },
 }
 
 /// Validates that the amnesty amount is within sane bounds.
@@ -242,6 +258,172 @@ pub fn sanity_check_amnesty_amount(
     }
 
     Ok(())
+}
+
+/// The fees every transaction of a swap will pay, as agreed during setup.
+///
+/// Some of these are proposed by the taker and some by the maker, but by the
+/// time we check the budget they are all fixed for the rest of the swap.
+#[derive(Clone, Copy, Debug)]
+pub struct TransactionFees {
+    pub tx_cancel_fee: bitcoin::Amount,
+    pub tx_redeem_fee: bitcoin::Amount,
+    pub tx_punish_fee: bitcoin::Amount,
+    pub tx_refund_fee: bitcoin::Amount,
+    pub tx_partial_refund_fee: bitcoin::Amount,
+    pub tx_reclaim_fee: bitcoin::Amount,
+    pub tx_withhold_fee: bitcoin::Amount,
+    pub tx_mercy_fee: bitcoin::Amount,
+}
+
+/// The output scripts a swap pays to, needed to work out the relay dust limits.
+#[derive(Clone, Debug)]
+pub struct TransactionScripts {
+    pub refund: ::bitcoin::ScriptBuf,
+    pub redeem: ::bitcoin::ScriptBuf,
+    pub punish: ::bitcoin::ScriptBuf,
+}
+
+/// Dust limit of the 2-of-2 P2WSH outputs the protocol pays to.
+///
+/// Every one of them is a `Wsh` descriptor, so the script pubkey is always
+/// `OP_0 <32-byte hash>` and the dust limit does not depend on the keys.
+fn shared_output_dust_limit() -> bitcoin::Amount {
+    let witness_script = ::bitcoin::ScriptBuf::new();
+
+    ::bitcoin::ScriptBuf::new_p2wsh(&witness_script.wscript_hash()).minimal_non_dust()
+}
+
+/// Check that every Bitcoin transaction this swap may need can actually be
+/// built and relayed.
+///
+/// The transaction chain is a series of subtractions from the locked amount, and
+/// the parties propose most of the fees to each other. Two things can go wrong if
+/// nobody checks the totals up front:
+///
+/// - A fee larger than the output it is taken from makes `bitcoin::Amount`
+///   subtraction underflow. Transaction construction panics on that, and since
+///   swap setup is polled on the event loop the panic takes the whole daemon
+///   down with it.
+/// - A fee that leaves an output below the dust limit produces a transaction no
+///   node will relay, stranding whichever branch of the protocol needs it.
+///
+/// Both are reachable from fees alone even when each individual fee is close to
+/// our own estimate, because a swap can be small enough that the fees eat it.
+/// So we walk the whole chain here and reject the swap before we build anything.
+pub fn sanity_check_transaction_budget(
+    lock_amount: bitcoin::Amount,
+    amnesty_amount: bitcoin::Amount,
+    fees: &TransactionFees,
+    scripts: &TransactionScripts,
+) -> Result<(), SanityCheckError> {
+    let shared_dust = shared_output_dust_limit();
+
+    // TxCancel, TxRedeem and TxEarlyRefund all spend the lock output.
+    let cancel_output =
+        spendable_output("cancel", lock_amount, fees.tx_cancel_fee, shared_dust)?;
+    spendable_output(
+        "redeem",
+        lock_amount,
+        fees.tx_redeem_fee,
+        scripts.redeem.minimal_non_dust(),
+    )?;
+    spendable_output(
+        "early refund",
+        lock_amount,
+        fees.tx_refund_fee,
+        scripts.refund.minimal_non_dust(),
+    )?;
+
+    // TxPunish and TxFullRefund both spend the cancel output.
+    spendable_output(
+        "punish",
+        cancel_output,
+        fees.tx_punish_fee,
+        scripts.punish.minimal_non_dust(),
+    )?;
+    spendable_output(
+        "full refund",
+        cancel_output,
+        fees.tx_refund_fee,
+        scripts.refund.minimal_non_dust(),
+    )?;
+
+    // Without an anti-spam deposit the swap never takes the amnesty path.
+    if amnesty_amount == bitcoin::Amount::ZERO {
+        return Ok(());
+    }
+
+    // TxPartialRefund also spends the cancel output, but splits it into Bob's
+    // refund and the amnesty output on top of paying its fee.
+    let partial_refund_budget =
+        cancel_output
+            .checked_sub(amnesty_amount)
+            .ok_or(SanityCheckError::TransactionUnderfunded {
+                transaction: "partial refund",
+                input: cancel_output,
+                required: amnesty_amount,
+            })?;
+    spendable_output(
+        "partial refund",
+        partial_refund_budget,
+        fees.tx_partial_refund_fee,
+        scripts.refund.minimal_non_dust(),
+    )?;
+
+    if amnesty_amount < shared_dust {
+        return Err(SanityCheckError::TransactionUnderfunded {
+            transaction: "amnesty output",
+            input: amnesty_amount,
+            required: shared_dust,
+        });
+    }
+
+    // TxReclaim and TxWithhold compete for the amnesty output.
+    spendable_output(
+        "reclaim",
+        amnesty_amount,
+        fees.tx_reclaim_fee,
+        scripts.refund.minimal_non_dust(),
+    )?;
+    let withhold_output =
+        spendable_output("withhold", amnesty_amount, fees.tx_withhold_fee, shared_dust)?;
+
+    // TxMercy spends the withhold output.
+    spendable_output(
+        "mercy",
+        withhold_output,
+        fees.tx_mercy_fee,
+        scripts.refund.minimal_non_dust(),
+    )?;
+
+    Ok(())
+}
+
+/// Take `fee` out of `input` and check the remainder is still relayable.
+fn spendable_output(
+    transaction: &'static str,
+    input: bitcoin::Amount,
+    fee: bitcoin::Amount,
+    dust_limit: bitcoin::Amount,
+) -> Result<bitcoin::Amount, SanityCheckError> {
+    let output = input
+        .checked_sub(fee)
+        .ok_or(SanityCheckError::TransactionUnderfunded {
+            transaction,
+            input,
+            required: fee,
+        })?;
+
+    if output < dust_limit {
+        return Err(SanityCheckError::TransactionOutputIsDust {
+            transaction,
+            output,
+            dust_limit,
+        });
+    }
+
+    Ok(output)
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -496,5 +678,124 @@ mod tests {
         let amnesty = bitcoin::Amount::from_sat(RATIO_CEILING + 1);
         sanity_check_amnesty_amount(LOCK, amnesty, FEE, FEE, FEE, FEE)
             .expect_err("amnesty above 20% ratio should be rejected");
+    }
+
+    fn scripts() -> TransactionScripts {
+        // Any P2WPKH address will do; we only ever read the dust limit off these.
+        let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+            .parse::<::bitcoin::Address<::bitcoin::address::NetworkUnchecked>>()
+            .expect("hardcoded address to parse")
+            .assume_checked();
+
+        TransactionScripts {
+            refund: address.script_pubkey(),
+            redeem: address.script_pubkey(),
+            punish: address.script_pubkey(),
+        }
+    }
+
+    fn fees(fee: bitcoin::Amount) -> TransactionFees {
+        TransactionFees {
+            tx_cancel_fee: fee,
+            tx_redeem_fee: fee,
+            tx_punish_fee: fee,
+            tx_refund_fee: fee,
+            tx_partial_refund_fee: fee,
+            tx_reclaim_fee: fee,
+            tx_withhold_fee: fee,
+            tx_mercy_fee: fee,
+        }
+    }
+
+    #[test]
+    fn budget_accepts_ordinary_fees() {
+        sanity_check_transaction_budget(
+            LOCK,
+            bitcoin::Amount::from_sat(10_000_000),
+            &fees(FEE),
+            &scripts(),
+        )
+        .expect("a 1 BTC swap with minimal fees should be constructible");
+    }
+
+    #[test]
+    fn budget_accepts_a_swap_without_an_anti_spam_deposit() {
+        sanity_check_transaction_budget(LOCK, bitcoin::Amount::ZERO, &fees(FEE), &scripts())
+            .expect("a full refund swap should be constructible");
+    }
+
+    #[test]
+    fn budget_rejects_a_cancel_fee_larger_than_the_locked_amount() {
+        let lock = bitcoin::Amount::from_sat(50_000);
+        let mut fees = fees(FEE);
+        fees.tx_cancel_fee = lock + bitcoin::Amount::from_sat(1);
+
+        let error = sanity_check_transaction_budget(
+            lock,
+            bitcoin::Amount::ZERO,
+            &fees,
+            &scripts(),
+        )
+        .expect_err("a cancel fee above the locked amount cannot be paid");
+
+        assert!(
+            matches!(error, SanityCheckError::TransactionUnderfunded { transaction, .. } if transaction == "cancel"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn budget_rejects_fees_that_leave_the_refund_output_as_dust() {
+        // The refund spends the cancel output, so together the two fees have to
+        // leave more than the dust limit behind.
+        let lock = bitcoin::Amount::from_sat(2_000);
+        let fee = bitcoin::Amount::from_sat(900);
+
+        let error =
+            sanity_check_transaction_budget(lock, bitcoin::Amount::ZERO, &fees(fee), &scripts())
+                .expect_err("a swap this small leaves nothing relayable behind");
+
+        assert!(
+            matches!(error, SanityCheckError::TransactionOutputIsDust { .. }),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn budget_rejects_an_anti_spam_deposit_the_cancel_output_cannot_fund() {
+        // This is what the amnesty ratio check on its own misses: the deposit is
+        // only 20% of the locked amount, but the cancel fee has already eaten
+        // enough of it that the partial refund cannot pay for both.
+        let lock = bitcoin::Amount::from_sat(100_000);
+        let amnesty = bitcoin::Amount::from_sat(20_000);
+        let mut fees = fees(FEE);
+        fees.tx_cancel_fee = bitcoin::Amount::from_sat(85_000);
+
+        let error = sanity_check_transaction_budget(lock, amnesty, &fees, &scripts())
+            .expect_err("the cancel output cannot fund the anti-spam deposit");
+
+        assert!(
+            matches!(
+                error,
+                SanityCheckError::TransactionUnderfunded { .. }
+                    | SanityCheckError::TransactionOutputIsDust { .. }
+            ),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn budget_rejects_a_withhold_fee_larger_than_the_anti_spam_deposit() {
+        let amnesty = bitcoin::Amount::from_sat(5_000);
+        let mut fees = fees(FEE);
+        fees.tx_withhold_fee = amnesty + bitcoin::Amount::from_sat(1);
+
+        let error = sanity_check_transaction_budget(LOCK, amnesty, &fees, &scripts())
+            .expect_err("a withhold fee above the deposit cannot be paid");
+
+        assert!(
+            matches!(error, SanityCheckError::TransactionUnderfunded { transaction, .. } if transaction == "withhold"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -36,19 +36,10 @@ impl TxWithhold {
         B: PublicKey,
         spending_fee: Amount,
     ) -> Result<Self> {
-        // TODO: Handle case where fee >= amnesty_amount more gracefully
-        // For now, assert to catch this during development
-        assert!(
-            tx_partial_refund.anti_spam_deposit() > spending_fee,
-            "TxWithhold fee ({}) must be less than amnesty amount ({})",
-            spending_fee,
-            tx_partial_refund.anti_spam_deposit()
-        );
-
         let burn_output_descriptor = build_shared_output_descriptor(A.0, B.0)?;
 
         let tx_withhold =
-            tx_partial_refund.build_withhold_transaction(&burn_output_descriptor, spending_fee);
+            tx_partial_refund.build_withhold_transaction(&burn_output_descriptor, spending_fee)?;
 
         let digest = SighashCache::new(&tx_withhold)
             .p2wsh_signature_hash(
