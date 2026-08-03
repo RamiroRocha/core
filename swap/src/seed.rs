@@ -127,6 +127,10 @@ impl Seed {
 
         tracing::debug!("Reading in seed from {}", file.display());
 
+        // Seed files written before we started creating them with 0600 are
+        // readable by every local user, so repair them as we go.
+        restrict_permissions(file);
+
         Self::from_pem(pem)
     }
 
@@ -152,10 +156,74 @@ impl Seed {
 
         let pem_string = encode(&pem);
 
-        let mut file = File::create(seed_file)?;
+        let mut file = create_private_file(&seed_file)?;
         file.write_all(pem_string.as_bytes())?;
 
         Ok(())
+    }
+}
+
+/// Create (or truncate) a file that only the current user can read.
+///
+/// This file holds the root secret from which the Bitcoin wallet, the Monero
+/// wallet and the libp2p identity are derived, so the default permissions of
+/// `File::create` (0644 under a typical umask) would hand every local user the
+/// keys to the node's funds.
+fn create_private_file(path: &Path) -> Result<File, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        Ok(fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?)
+    }
+
+    #[cfg(not(unix))]
+    {
+        Ok(File::create(path)?)
+    }
+}
+
+/// Drop any group and world permissions from an existing seed file.
+///
+/// Best effort: a seed we cannot chmod (for example on a filesystem without
+/// Unix permissions) is still a usable seed, so we only warn.
+fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Ok(metadata) = fs::metadata(path) else {
+            return;
+        };
+
+        let mode = metadata.permissions().mode();
+
+        if mode & 0o077 == 0 {
+            return;
+        }
+
+        tracing::warn!(
+            path = %path.display(),
+            "Seed file is readable by other users, restricting it to the current user"
+        );
+
+        if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700)) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "Failed to restrict the permissions of the seed file"
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 
